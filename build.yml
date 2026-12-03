@@ -1,0 +1,332 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Androidプロジェクトを生成
+        run: |
+          set -e
+          mkdir -p android && cd android
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MapMaker"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.mapmaker"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.mapmaker"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.activity:activity-ktx:1.9.2")
+              implementation("androidx.webkit:webkit:1.11.0")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.MapMaker">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/mapmaker
+          cat > app/src/main/java/com/example/mapmaker/MainActivity.kt <<'EOF_FILE'
+          package com.example.mapmaker
+
+          import android.annotation.SuppressLint
+          import android.content.Intent
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Bundle
+          import android.util.Base64
+          import android.webkit.JavascriptInterface
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebResourceResponse
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.webkit.WebViewAssetLoader
+
+          class MainActivity : ComponentActivity() {
+
+              private lateinit var web: WebView
+              private var fileCallback: ValueCallback<Array<Uri>>? = null
+              private var pendingSave: ByteArray? = null
+
+              // 「開く」(input type=file) 用のファイル選択
+              private val pickFile =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                      val uris = WebChromeClient.FileChooserParams.parseResult(r.resultCode, r.data)
+                      fileCallback?.onReceiveValue(uris)
+                      fileCallback = null
+                  }
+
+              // 「保存」「画像DL」用の保存先選択
+              private val createDoc =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                      val uri = r.data?.data
+                      val bytes = pendingSave
+                      pendingSave = null
+                      if (r.resultCode == RESULT_OK && uri != null && bytes != null) {
+                          try {
+                              contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                              saveDone(true, null)
+                          } catch (e: Exception) {
+                              saveDone(false, "failed")
+                          }
+                      } else {
+                          saveDone(false, "declined")
+                      }
+                  }
+
+              private fun saveDone(ok: Boolean, code: String?) {
+                  val c = if (code == null) "null" else "'$code'"
+                  web.evaluateJavascript("window.__saveDone && window.__saveDone($ok, $c)", null)
+              }
+
+              inner class Bridge {
+                  @JavascriptInterface
+                  fun save(filename: String, mime: String, base64: String) {
+                      runOnUiThread {
+                          pendingSave = Base64.decode(base64, Base64.DEFAULT)
+                          val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                              addCategory(Intent.CATEGORY_OPENABLE)
+                              type = mime
+                              putExtra(Intent.EXTRA_TITLE, filename)
+                          }
+                          createDoc.launch(intent)
+                      }
+                  }
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val loader = WebViewAssetLoader.Builder()
+                      .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+                      .build()
+
+                  web = WebView(this).apply {
+                      setBackgroundColor(Color.parseColor("#2A2723"))
+                      settings.apply {
+                          javaScriptEnabled = true
+                          domStorageEnabled = true   // IndexedDB / localStorage
+                          allowFileAccess = false
+                          allowContentAccess = false
+                          setSupportZoom(false)
+                          builtInZoomControls = false
+                          cacheMode = WebSettings.LOAD_DEFAULT
+                      }
+                      addJavascriptInterface(Bridge(), "AndroidBridge")
+                      webViewClient = object : WebViewClient() {
+                          override fun shouldInterceptRequest(
+                              view: WebView, request: WebResourceRequest
+                          ): WebResourceResponse? = loader.shouldInterceptRequest(request.url)
+                      }
+                      webChromeClient = object : WebChromeClient() {
+                          override fun onShowFileChooser(
+                              webView: WebView,
+                              callback: ValueCallback<Array<Uri>>,
+                              params: FileChooserParams
+                          ): Boolean {
+                              fileCallback?.onReceiveValue(null)
+                              fileCallback = callback
+                              return try {
+                                  pickFile.launch(params.createIntent())
+                                  true
+                              } catch (e: Exception) {
+                                  fileCallback = null
+                                  false
+                              }
+                          }
+                      }
+                  }
+                  setContentView(web)
+                  web.loadUrl("https://appassets.androidplatform.net/assets/index.html")
+              }
+
+              override fun onBackPressed() {
+                  // 地図編集中に誤って終了しないよう、そのまま通常の戻る動作に任せる
+                  super.onBackPressed()
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources>
+              <string name="app_name">地図メーカー</string>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'EOF_FILE'
+          <resources>
+              <style name="Theme.MapMaker" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">#2A2723</item>
+                  <item name="android:statusBarColor">#2A2723</item>
+                  <item name="android:navigationBarColor">#2A2723</item>
+              </style>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'EOF_FILE'
+          <resources>
+              <color name="ic_bg">#3F7FB6</color>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_fg.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <group
+                  android:scaleX="1.6"
+                  android:scaleY="1.6"
+                  android:translateX="29.2"
+                  android:translateY="26.8">
+                  <path
+                      android:fillColor="#B9D3A0"
+                      android:pathData="M6,22c3,-1 3,-7 8,-8s4,-6 9,-6c2,0 3,3 2,6s-3,4 -3,8 -6,5 -10,4 -7,-2 -6,-4z" />
+              </group>
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/assets
+          cat > /tmp/shim.js <<'EOF_FILE'
+          <script>
+          /* Android WebView用: アプリ側の「保存」(blobダウンロード)をネイティブの保存ダイアログへ橋渡しする */
+          window.claude={use:async function(n){
+            if(n!=='downloads'||!window.AndroidBridge)return null;
+            return {save:function(o){return new Promise(function(res,rej){
+              var r=new FileReader();
+              r.onload=function(){
+                var b64=String(r.result).split(',')[1]||'';
+                window.__saveDone=function(ok,code){ok?res(true):rej({code:code||'failed'})};
+                AndroidBridge.save(o.filename,(o.data&&o.data.type)||'application/octet-stream',b64);
+              };
+              r.onerror=function(){rej({code:'failed'})};
+              r.readAsDataURL(o.data);
+            })}};
+          }};
+          </script>
+          EOF_FILE
+          cd ..
+          html="$(ls *.html | head -n 1)"
+          echo "使うHTML: $html"
+          cp "$html" /tmp/src.html
+          python3 - <<'EOF_PY'
+          src = open('/tmp/src.html', encoding='utf8').read()
+          shim = open('/tmp/shim.js', encoding='utf8').read()
+          marker = '<div id="app"></div>\n'
+          assert marker in src, 'app div not found'
+          open('android/app/src/main/assets/index.html', 'w', encoding='utf8').write(src.replace(marker, marker + shim + '\n', 1))
+          EOF_PY
+
+      - name: APKをビルド
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: APKをコピー
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk MapMaker.apk
+
+      - name: Releasesに公開
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: MapMaker.apk
